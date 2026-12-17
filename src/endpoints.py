@@ -1,11 +1,10 @@
 import asyncio
+import html
 import json
 import time
 import warnings
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from typing import Annotated
-from urllib.parse import urldefrag
+from urllib.parse import parse_qsl, urldefrag
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -237,53 +236,42 @@ async def setup_routes(request: LinkRequest, dep: BrowserDep) -> None:
             if route.request.resource_type in ("image", "media", "font"):
                 await route.abort()
             else:
-                # ponytail: routes run LIFO, so the one-shot POST handler (registered
-                # later) runs FIRST; fallback() (not continue_) hands control to this
-                # media route after it.
                 await route.fallback()
 
         await dep.page.route("**/*", block_media_route)
 
 
-@asynccontextmanager
-async def _post_navigation_route(
+async def _post_form_navigation(
     dep: BrowserDep,
     request: LinkRequest,
-) -> AsyncIterator[None]:
-    """Intercept the initial main-frame navigation and rewrite it as a form POST."""
-    if request.cmd != "request.post":
-        yield
-        return
+    timer: TimeoutTimer,
+) -> Response:
+    """
+    Submit the POST as a real form navigation instead of rewriting a navigation via a route.
 
-    handled = False
-
-    async def post_route(route: Route) -> None:
-        nonlocal handled
-        if (
-            not handled
-            and route.request.is_navigation_request()
-            and route.request.frame == dep.page.main_frame
-        ):
-            handled = True
-            headers = {
-                k: v
-                for k, v in route.request.headers.items()
-                if k.lower() not in ("content-type", "content-length")
-            }
-            headers["content-type"] = "application/x-www-form-urlencoded"
-            await route.continue_(
-                method="POST",
-                post_data=request.post_data or "",
-                headers=headers,
-            )
-            return
-        await route.fallback()
-
-    await dep.page.route("**/*", post_route)
-    try:
-        yield
-    finally:
-        await dep.page.unroute("**/*", post_route)
+    Playwright's `route.continue_(method="POST", ...)` fails with
+    NS_ERROR_PROXY_CONNECTION_REFUSED when the browser is launched behind an
+    authenticating proxy; an ordinary form submit carries the same main-frame
+    POST navigation through the proxy.
+    """
+    page = dep.page
+    post_data = request.post_data or ""
+    fields = parse_qsl(post_data, keep_blank_values=True)
+    if not fields and post_data:
+        fields = [("data", post_data)]
+    inputs = "".join(
+        f'<input type="hidden" name="{html.escape(name, quote=True)}"'
+        f' value="{html.escape(value, quote=True)}">'
+        for name, value in fields
+    )
+    await page.goto("about:blank", timeout=remaining_ms(timer))
+    await page.set_content(
+        f'<form method="POST" action="{html.escape(request.url, quote=True)}">'
+        f"{inputs}</form>"
+    )
+    async with page.expect_navigation(timeout=remaining_ms(timer)) as nav_info:
+        await page.evaluate("document.forms[0].submit()")
+    return await nav_info.value
 
 
 async def _navigate_and_solve(
@@ -308,7 +296,9 @@ async def _navigate_and_solve(
     page.on("response", on_response)
     page.on("framenavigated", on_navigation)
     try:
-        async with _post_navigation_route(dep, request):
+        if request.cmd == "request.post":
+            initial = await _post_form_navigation(dep, request, timer)
+        else:
             initial = await page.goto(request.url, timeout=remaining_ms(timer))
         await page.wait_for_load_state(state="domcontentloaded", timeout=remaining_ms(timer))
         if await challenge_present(page):

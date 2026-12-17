@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import html
 import json
@@ -10,6 +11,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from json import JSONDecodeError
 from unittest.mock import AsyncMock, MagicMock, call, patch
+from urllib.parse import parse_qsl
 
 import httpx2
 import pytest
@@ -547,31 +549,27 @@ class _RouteHarness:
         return "network"
 
 
+async def _expect_navigation_side_effect(page: BrowserDepClass, response: object) -> None:
+    """Mock page.expect_navigation as an async context manager yielding the response."""
+    future: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+    future.set_result(response)
+    context = MagicMock()
+    context.__aenter__ = AsyncMock(return_value=MagicMock(value=future))
+    context.__aexit__ = AsyncMock(return_value=False)
+    page.expect_navigation = MagicMock(side_effect=lambda **_kwargs: context)
+
+
+def _form_html_on_page(page: BrowserDepClass) -> str:
+    """Return the form HTML handed to page.set_content."""
+    return page.set_content.await_args.args[0]
+
+
 @pytest.mark.asyncio
-async def test_request_post_rewrites_only_initial_main_frame_navigation():
-    """request.post rewrites the initial main-frame navigation once and unroutes."""
+async def test_request_post_submits_a_form_navigation_instead_of_a_route():
+    """request.post navigates through a real form submit and installs no route."""
     dep = fake_dep()
-    harness = _RouteHarness(dep)
-    original_goto = dep.page.goto.return_value
-
-    async def simulate_goto(url: str, **_kwargs: object) -> object:
-        await harness.dispatch(
-            url,
-            headers={
-                "User-Agent": "UnitTestBrowser/1.0",
-                "Content-Type": "text/plain",
-                "Content-Length": "99",
-            },
-        )
-        # Non-navigation, iframe navigation, and subsequent redirects must fall back.
-        await harness.dispatch(
-            f"{url}/app.js", resource_type="script", is_navigation=False
-        )
-        await harness.dispatch(f"{url}/frame", frame=MagicMock(), is_navigation=True)
-        await harness.dispatch(f"{url}/after-redirect", is_navigation=True)
-        return original_goto
-
-    dep.page.goto = AsyncMock(side_effect=simulate_goto)
+    response_mock = dep.page.goto.return_value
+    await _expect_navigation_side_effect(dep.page, response_mock)
 
     response = await read_item(
         LinkRequest(
@@ -583,41 +581,24 @@ async def test_request_post_rewrites_only_initial_main_frame_navigation():
     )
 
     assert response.status == "ok"
-    assert harness.outcomes == [
-        (
-            "continue",
-            {
-                "method": "POST",
-                "post_data": "a=1&b=2",
-                "headers": {
-                    "User-Agent": "UnitTestBrowser/1.0",
-                    "content-type": "application/x-www-form-urlencoded",
-                },
-            },
-        ),
-        ("network", {"url": "https://example.test/post/app.js"}),
-        ("network", {"url": "https://example.test/post/frame"}),
-        ("network", {"url": "https://example.test/post/after-redirect"}),
-    ]
-    dep.page.unroute.assert_awaited_once()
-    assert harness.handlers == []
+    dep.page.route.assert_not_called()
+    dep.page.unroute.assert_not_called()
+    assert dep.page.goto.await_args_list[0].args[0] == "about:blank"
+    form = _form_html_on_page(dep.page)
+    assert '<form method="POST" action="https://example.test/post">' in form
+    assert '<input type="hidden" name="a" value="1">' in form
+    assert '<input type="hidden" name="b" value="2">' in form
+    dep.page.evaluate.assert_awaited_once_with("document.forms[0].submit()")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("post_data", ["", None])
 async def test_request_post_allows_empty_or_omitted_post_data(post_data: str | None):
-    """Empty or omitted postData still submits an HTTP POST with empty body."""
+    """Empty or omitted postData still submits an HTTP POST with an empty body."""
     dep = fake_dep()
-    harness = _RouteHarness(dep)
-    original_goto = dep.page.goto.return_value
+    await _expect_navigation_side_effect(dep.page, dep.page.goto.return_value)
 
-    async def simulate_goto(url: str, **_kwargs: object) -> object:
-        await harness.dispatch(url)
-        return original_goto
-
-    dep.page.goto = AsyncMock(side_effect=simulate_goto)
-
-    await read_item(
+    response = await read_item(
         LinkRequest(
             cmd="request.post",
             url="https://example.test/post",
@@ -626,43 +607,39 @@ async def test_request_post_allows_empty_or_omitted_post_data(post_data: str | N
         dep,
     )
 
-    assert harness.outcomes[0] == (
-        "continue",
-        {
-            "method": "POST",
-            "post_data": "",
-            "headers": {
-                "user-agent": "UnitTestBrowser/1.0",
-                "content-type": "application/x-www-form-urlencoded",
-            },
-        },
-    )
+    assert response.status == "ok"
+    form = _form_html_on_page(dep.page)
+    assert form == '<form method="POST" action="https://example.test/post"></form>'
 
 
 @pytest.mark.asyncio
-async def test_request_post_composes_with_block_media_routes():
-    """POST interceptor and block_media_route cooperate cleanly via route.fallback()."""
+async def test_request_post_form_escapes_the_post_data_and_url():
+    """Post data and the action URL are HTML-escaped inside the generated form."""
+    dep = fake_dep()
+    await _expect_navigation_side_effect(dep.page, dep.page.goto.return_value)
+
+    await read_item(
+        LinkRequest(
+            cmd="request.post",
+            url="https://example.test/post?a=1&b=2",
+            postData='a=<b>&c=d"e',
+        ),
+        dep,
+    )
+
+    form = _form_html_on_page(dep.page)
+    assert 'action="https://example.test/post?a=1&amp;b=2"' in form
+    assert 'name="a"' in form
+    assert 'name="c"' in form
+    assert "<b>" not in form
+
+
+@pytest.mark.asyncio
+async def test_request_post_keeps_block_media_route_registered():
+    """The form submit leaves the block_media route registered and unrouted."""
     dep = fake_dep()
     harness = _RouteHarness(dep)
-    original_goto = dep.page.goto.return_value
-
-    async def simulate_goto(url: str, **_kwargs: object) -> object:
-        assert await harness.dispatch(url) == "continue"
-        assert (
-            await harness.dispatch(
-                f"{url}/img.png", resource_type="image", is_navigation=False
-            )
-            == "abort"
-        )
-        assert (
-            await harness.dispatch(
-                f"{url}/data.json", resource_type="fetch", is_navigation=False
-            )
-            == "network"
-        )
-        return original_goto
-
-    dep.page.goto = AsyncMock(side_effect=simulate_goto)
+    await _expect_navigation_side_effect(dep.page, dep.page.goto.return_value)
 
     response = await read_item(
         LinkRequest(
@@ -675,11 +652,10 @@ async def test_request_post_composes_with_block_media_routes():
     )
 
     assert response.status == "ok"
-    assert harness.outcomes[0][0] == "continue"
-    assert harness.outcomes[1][0] == "abort"
-    assert harness.outcomes[2] == ("network", {"url": "https://example.test/post/data.json"})
-    # Only the one-shot POST route is unrouted; block_media stays registered.
     assert len(harness.handlers) == 1
+    dep.page.unroute.assert_not_called()
+    assert await harness.dispatch("https://example.test/img.png", resource_type="image", is_navigation=False) == "abort"
+    assert await harness.dispatch("https://example.test/data.json", resource_type="fetch", is_navigation=False) == "network"
 
 
 @pytest.mark.asyncio
@@ -690,14 +666,14 @@ async def test_request_post_composes_with_block_media_routes():
         (PlaywrightError("NS_ERROR_UNKNOWN_HOST"), HTTPStatus.BAD_GATEWAY),
     ],
 )
-async def test_request_post_unroutes_when_goto_fails(
+async def test_request_post_navigation_error_maps_to_http_status(
     error: Exception,
     expected_status: HTTPStatus,
 ):
-    """The one-shot POST route must be unrouted even when page.goto fails."""
+    """A navigation failure on the form submit maps to the same status codes as before."""
     dep = fake_dep()
-    harness = _RouteHarness(dep)
-    dep.page.goto = AsyncMock(side_effect=error)
+    await _expect_navigation_side_effect(dep.page, dep.page.goto.return_value)
+    dep.page.evaluate = AsyncMock(side_effect=error)
 
     with pytest.raises(HTTPException) as exc:
         await read_item(
@@ -710,8 +686,7 @@ async def test_request_post_unroutes_when_goto_fails(
         )
 
     assert exc.value.status_code == expected_status
-    dep.page.unroute.assert_awaited_once()
-    assert harness.handlers == []
+
 
 
 @pytest.mark.asyncio
@@ -850,12 +825,12 @@ def test_real_browser_request_post_against_local_server(payload_data: str | None
     assert recorded.headers.get("content-type", "").startswith(
         "application/x-www-form-urlencoded"
     )
-    expected_body = (payload_data or "").encode("utf-8")
-    assert recorded.body == expected_body
+    expected_pairs = parse_qsl(payload_data or "", keep_blank_values=True)
+    assert parse_qsl(recorded.body.decode("utf-8"), keep_blank_values=True) == expected_pairs
 
     echoed = _extract_json_from_solution(response.json()["solution"]["response"])
     assert echoed["method"] == "POST"
-    assert echoed["rawBody"] == (payload_data or "")
+    assert parse_qsl(str(echoed["rawBody"]), keep_blank_values=True) == expected_pairs
 
 
 @pytest.mark.external
